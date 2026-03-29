@@ -132,37 +132,113 @@ class StatementParserService {
     final transactions = <ParsedTransaction>[];
     final lines = text.split('\n');
 
-    // Common pattern: Date Description Debit Credit Balance
-    final dateAmountPattern = RegExp(
-      r'(\d{1,2}[/\-]\d{1,2}[/\-]\d{2,4})\s+(.*?)\s+(\d{1,3}(?:,\d{3})*(?:\.\d{2})?)\s*(?:(Cr|Dr|CR|DR))?',
-    );
+    // Date Pattern: matches 12-03-2023, 12/03/23, 12-Mar-2023, 12 Mar 2023, etc.
+    final datePattern = RegExp(r'^(\d{1,2}[/\-\s](?:\d{1,2}|[A-Za-z]{3})[/\-\s]\d{2,4})');
+    final amountPattern = RegExp(r'([\d,]+\.\d{2})');
+
+    final rawEntries = <Map<String, dynamic>>[];
 
     for (final line in lines) {
-      final match = dateAmountPattern.firstMatch(line.trim());
-      if (match == null) continue;
+      final trimmed = line.trim();
+      final dateMatch = datePattern.firstMatch(trimmed);
+      if (dateMatch == null) continue;
 
-      try {
-        final date = _parseDate(match.group(1)!);
-        if (date == null) continue;
+      final date = _parseDate(dateMatch.group(1)!);
+      if (date == null) continue;
 
-        final desc = match.group(2)?.trim() ?? '';
-        final amount = _parseAmount(match.group(3)!);
-        final typeIndicator = match.group(4)?.toUpperCase() ?? '';
-        final type = typeIndicator == 'CR' ? 'income' : 'expense';
+      // Extract all monetary amounts from the line
+      final amountMatches = amountPattern.allMatches(trimmed).toList();
+      if (amountMatches.isEmpty) continue;
 
+      double amount = 0;
+      double? balance;
+
+      // If we see two amounts at the end, the last is balance, the previous is txn amount.
+      if (amountMatches.length >= 2) {
+         amount = _parseAmount(amountMatches[amountMatches.length - 2].group(1)!);
+         balance = _parseAmount(amountMatches.last.group(1)!);
+      } else {
+         amount = _parseAmount(amountMatches.last.group(1)!);
+      }
+      
+      if (amount == 0 && balance == null) {
+        // Some statements have lines that are purely balance forwards
+        continue; 
+      }
+
+      // Clean up description by stripping the matched date and amounts
+      var desc = trimmed.substring(dateMatch.end).trim();
+      for (final m in amountMatches) {
+        desc = desc.replaceFirst(m.group(1)!, '');
+      }
+      desc = desc.replaceAll(RegExp(r'\b(Cr|Dr|CR|DR)\b'), '').trim();
+      
+      final valueDateMatch = datePattern.firstMatch(desc);
+      if (valueDateMatch != null && valueDateMatch.start == 0) {
+         desc = desc.substring(valueDateMatch.end).trim();
+      }
+      
+      desc = desc.replaceAll(RegExp(r'\s+'), ' ').trim();
+
+      rawEntries.add({
+        'date': date,
+        'desc': desc,
+        'amount': amount,
+        'balance': balance,
+        'originalLine': trimmed,
+      });
+    }
+
+    // Pass 2: determine income/expense using layout heuristics and running balance
+    for (int i = 0; i < rawEntries.length; i++) {
+        final entry = rawEntries[i];
+        final double amount = entry['amount'];
+        final double? balance = entry['balance'];
+        
         if (amount == 0) continue;
 
+        String type = '';
+        final String descUpper = entry['desc'].toUpperCase();
+        final String origLineUpper = entry['originalLine'].toUpperCase();
+        
+        // 1. Check for explicit Dr/Cr suffix
+        if (origLineUpper.endsWith(' CR')) {
+           type = 'income';
+        } else if (origLineUpper.endsWith(' DR')) {
+           type = 'expense';
+        } 
+        // 2. Check internal transaction markings
+        else if (descUpper.contains(' CR/') || descUpper.contains('-CR') || 
+                   descUpper.contains('BY TRANSFER') || descUpper.contains('CREDIT')) {
+           type = 'income';
+        } else if (descUpper.contains(' DR/') || descUpper.contains('-DR') || 
+                   descUpper.contains('TO TRANSFER') || descUpper.contains('DEBIT')) {
+           type = 'expense';
+        }
+        
+        // 3. Compare with previous balance if unknown
+        if (type == '' && balance != null) {
+            if (i > 0 && rawEntries[i-1]['balance'] != null) {
+               final prevBalance = rawEntries[i-1]['balance'];
+               if (balance > prevBalance) {
+                  type = 'income';
+               } else if (balance <= prevBalance) {
+                  type = 'expense';
+               }
+            }
+        }
+        
+        // Final fallback
+        if (type == '') type = 'expense';
+
         transactions.add(ParsedTransaction(
-          date: date,
-          merchant: _extractMerchant(desc),
+          date: entry['date'],
+          merchant: _extractMerchant(entry['desc']),
           amount: amount,
           type: type,
-          suggestedCategory: _suggestCategory(desc),
-          description: desc,
+          suggestedCategory: _suggestCategory(entry['desc']),
+          description: entry['desc'],
         ));
-      } catch (_) {
-        continue;
-      }
     }
 
     return transactions;
@@ -180,13 +256,14 @@ class StatementParserService {
   }
 
   DateTime? _parseDate(String dateStr) {
+    final normalized = dateStr.replaceAll(' ', '-').replaceAll('/', '-');
     final formats = [
-      'dd/MM/yyyy', 'dd-MM-yyyy', 'MM/dd/yyyy', 'yyyy-MM-dd',
-      'dd/MM/yy', 'dd-MM-yy', 'd/M/yyyy', 'd-M-yyyy',
+      'dd-MM-yyyy', 'dd-MM-yy', 'yyyy-MM-dd',
+      'dd-MMM-yyyy', 'dd-MMM-yy', 'd-MMM-yyyy', 'd-MMM-yy'
     ];
     for (final fmt in formats) {
       try {
-        return DateFormat(fmt).parseStrict(dateStr);
+        return DateFormat(fmt).parseStrict(normalized);
       } catch (_) {
         continue;
       }
@@ -205,9 +282,16 @@ class StatementParserService {
   }
 
   String _extractMerchant(String description) {
-    // Take the first meaningful part of the description
-    final parts = description.split(RegExp(r'[/\-|]'));
-    final cleaned = parts.first.trim();
+    if (description.isEmpty) return 'Unknown';
+    String cleaned = description;
+    
+    // Remove common banking prefixes
+    cleaned = cleaned.replaceAll(RegExp(r'^(UPI|NEFT|RTGS|IMPS|TO TRANSFER|BY TRANSFER|POS|ECOM)[/\-\s]+', caseSensitive: false), '');
+    
+    final parts = cleaned.split(RegExp(r'[/\-|]'));
+    cleaned = parts.first.trim();
+    
+    if (cleaned.isEmpty) cleaned = description;
     return cleaned.length > 50 ? cleaned.substring(0, 50) : cleaned;
   }
 

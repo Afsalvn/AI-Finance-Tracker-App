@@ -354,11 +354,14 @@ class _LoginScreenState extends State<LoginScreen> {
                         size: 14,
                         color: AppTheme.accentGreen.withValues(alpha: 0.7)),
                     const SizedBox(width: 6),
-                    Text(
-                      'All data stored locally on your device',
-                      style: TextStyle(
-                        fontSize: 12,
-                        color: AppTheme.textMuted.withValues(alpha: 0.7),
+                    Flexible(
+                      child: Text(
+                        'All data stored locally on your device',
+                        style: TextStyle(
+                          fontSize: 12,
+                          color: AppTheme.textMuted.withValues(alpha: 0.7),
+                        ),
+                        textAlign: TextAlign.center,
                       ),
                     ),
                   ],

@@ -26,7 +26,7 @@ class AppDatabase extends _$AppDatabase {
   AppDatabase.forTesting(super.e);
 
   @override
-  int get schemaVersion => 1;
+  int get schemaVersion => 2;
 
   @override
   MigrationStrategy get migration => MigrationStrategy(
@@ -35,7 +35,14 @@ class AppDatabase extends _$AppDatabase {
           await _seedDefaultData();
         },
         onUpgrade: (Migrator m, int from, int to) async {
-          // Future schema migrations go here.
+          if (from == 1) {
+             await (update(accounts)..where((a) => a.id.equals(1))).write(
+                const AccountsCompanion(name: Value('Bank of Baroda'), bankName: Value('Bank of Baroda'))
+             );
+             await (update(accounts)..where((a) => a.id.equals(2))).write(
+                const AccountsCompanion(name: Value('SBI Savings'), bankName: Value('State Bank of India'))
+             );
+          }
         },
       );
 
@@ -53,8 +60,8 @@ class AppDatabase extends _$AppDatabase {
 
     // Insert two demo accounts
     await into(accounts).insert(AccountsCompanion.insert(
-      name: 'HDFC Savings',
-      bankName: 'HDFC Bank',
+      name: 'Bank of Baroda',
+      bankName: 'Bank of Baroda',
       accountType: const Value('savings'),
       balance: const Value(50000.0),
       currency: const Value('INR'),
@@ -63,7 +70,7 @@ class AppDatabase extends _$AppDatabase {
     ));
 
     await into(accounts).insert(AccountsCompanion.insert(
-      name: 'SBI Salary',
+      name: 'SBI Savings',
       bankName: 'State Bank of India',
       accountType: const Value('savings'),
       balance: const Value(125000.0),
